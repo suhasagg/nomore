@@ -11,13 +11,17 @@ const encodeProject = (path: string) => path.replace(/[^a-zA-Z0-9]/g, "-");
 
 export async function listSessionFiles(configDir: string, opts: { sinceMs: number; project?: string }): Promise<string[]> {
   const root = join(configDir, "projects");
-  const dirs = await readdir(root).catch(() => [] as string[]);
+  const readDirectory = async (path: string) => readdir(path, { withFileTypes: true }).catch((e: NodeJS.ErrnoException) => {
+    if (e.code === "ENOENT") return [];
+    throw new Error(`Cannot scan session directory ${path}: ${e.message}`, { cause: e });
+  });
+  const dirs = (await readDirectory(root)).filter((d) => d.isDirectory() || d.isSymbolicLink()).map((d) => d.name);
   const files: string[] = [];
   for (const d of dirs.sort()) {
     // Sessions started in a subfolder live in their own encoded folder ("-repo-web"); lookalikes ("-repo-other") are
     // removed later by the cwd check in runPipeline.
     if (opts.project !== undefined && d !== encodeProject(opts.project) && !d.startsWith(encodeProject(opts.project) + "-")) continue;
-    const names = await readdir(join(root, d)).catch(() => [] as string[]);
+    const names = (await readDirectory(join(root, d))).map((entry) => entry.name);
     for (const f of names.filter((n) => n.endsWith(".jsonl")).sort()) {
       const path = join(root, d, f);
       // Deleted since readdir: skip it. Any other stat error (EACCES) keeps the file, so parseSession counts it unreadable.
