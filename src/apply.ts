@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, rename, rmdir, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 const HEADING = "## nomore rules";
 
@@ -18,6 +19,32 @@ const writeAtomic = async (path: string, text: string, opts: { newMode?: number;
   await rename(tmp, target);
 };
 
+// Serialize cooperating processes across the complete read/merge/rename transaction.
+async function withTargetLock<T>(path: string, work: (target: string) => Promise<T>): Promise<T> {
+  await mkdir(dirname(path), { recursive: true });
+  const target = await realpath(path).catch(async (e: NodeJS.ErrnoException) => {
+    if (e.code !== "ENOENT") throw e;
+    return join(await realpath(dirname(path)), basename(path));
+  });
+  const lock = join(dirname(target), `.${basename(target)}.nomore.lock`);
+  const deadline = Date.now() + 3000;
+  for (;;) {
+    try {
+      await mkdir(lock, { mode: 0o700 });
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      if (Date.now() >= deadline) throw new Error(`Rule update is locked: ${lock}. Retry when the other writer finishes; inspect an abandoned lock before removing it.`);
+      await delay(25);
+    }
+  }
+  try {
+    return await work(target);
+  } finally {
+    await rmdir(lock);
+  }
+}
+
 const readOrEmpty = (path: string) =>
   readFile(path, "utf8").catch((e: NodeJS.ErrnoException) => {
     if (e.code === "ENOENT") return "";
@@ -27,6 +54,10 @@ const readOrEmpty = (path: string) =>
 // Spec › Machine-supported decision: chosen rules go at the end of the "## nomore rules" section; a rule already
 // written as a bullet anywhere in the file is skipped; existing content and line endings are kept; atomic write.
 export async function applyRules(target: string, rules: string[]): Promise<{ added: string[]; skipped: string[] }> {
+  return withTargetLock(target, (resolved) => applyRulesLocked(resolved, rules));
+}
+
+async function applyRulesLocked(target: string, rules: string[]): Promise<{ added: string[]; skipped: string[] }> {
   const old = await readOrEmpty(target);
   const eol = old.includes("\r\n") ? "\r\n" : "\n";
   const lines = old === "" ? [] : old.replace(/\r?\n$/, "").split(/\r?\n/);
@@ -60,16 +91,18 @@ export async function recordAdoption(
   nowIso: string,
 ): Promise<void> {
   const file = join(configDir, "nomore", "adopted.json");
-  const raw = await readOrEmpty(file);
-  let log: unknown[] = [];
-  if (raw !== "") {
-    try {
-      log = JSON.parse(raw);
-      if (!Array.isArray(log)) throw new Error("not a JSON array");
-    } catch (e) {
-      throw new Error(`${file} can't be read (${(e as Error).message}); fix or remove it`);
+  return withTargetLock(file, async (target) => {
+    const raw = await readOrEmpty(target);
+    let log: unknown[] = [];
+    if (raw !== "") {
+      try {
+        log = JSON.parse(raw);
+        if (!Array.isArray(log)) throw new Error("not a JSON array");
+      } catch (e) {
+        throw new Error(`${file} can't be read (${(e as Error).message}); fix or remove it`);
+      }
     }
-  }
-  log.push({ ...entry, adoptedAt: nowIso });
-  await writeAtomic(file, JSON.stringify(log, null, 2) + "\n", { forceMode: 0o600 });
+    log.push({ ...entry, adoptedAt: nowIso });
+    await writeAtomic(target, JSON.stringify(log, null, 2) + "\n", { forceMode: 0o600 });
+  });
 }
