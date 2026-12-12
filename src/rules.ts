@@ -16,7 +16,10 @@ export async function readRuleLines(paths: string[], { imports = true }: { impor
   const read = async (path: string): Promise<string[]> => {
     if (seen.has(path)) return [];
     seen.add(path);
-    const text = await readFile(path, "utf8").catch(() => "");
+    const text = await readFile(path, "utf8").catch((e: NodeJS.ErrnoException) => {
+      if (e.code === "ENOENT") return "";
+      throw new Error(`Cannot read rule file ${path}: ${e.message}`, { cause: e });
+    });
     const out: string[] = [];
     for (const raw of text.split("\n")) {
       const line = raw.trim();
